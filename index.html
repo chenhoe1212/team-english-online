@@ -269,9 +269,12 @@
     // =========================================================================
     let sbClient = null;
     function getSbConfig() {
+      if (DEFAULT_SUPABASE_URL && DEFAULT_SUPABASE_ANON_KEY) {
+        return { url: DEFAULT_SUPABASE_URL.trim(), key: DEFAULT_SUPABASE_ANON_KEY.trim() };
+      }
       const saved = lsGet(LS_SB_CFG, null);
-      const url = (saved && saved.url) || DEFAULT_SUPABASE_URL;
-      const key = (saved && saved.key) || DEFAULT_SUPABASE_ANON_KEY;
+      const url = (saved && saved.url) || "";
+      const key = (saved && saved.key) || "";
       return { url: url.trim(), key: key.trim() };
     }
     function initSupabase() {
@@ -287,31 +290,22 @@
       return false;
     }
 
-    // Seed 2 realistic demo students for local teacher preview (never modifies real user data)
-    function ensureLocalSeed() {
+    // Remove legacy demo student if present in localStorage
+    function purgeDemoStudent() {
       const users = lsGet(LS_USERS, {});
-      if (!users["demo@team.edu.my"]) {
-        users["demo@team.edu.my"] = {
-          id: "local_demo_1",
-          email: "demo@team.edu.my",
-          name: "Wei Lun (演示学生)",
-          school: "SMK Taman Impian",
-          className: "1 Bestari",
-          role: "student",
-          passwordHash: sha256Fallback("123456"),
-          streak: 3,
-          unlockedForms: [1],
-          progress: {
-            "f1_l1": { formNum: 1, completed: true, bestScore: 5, total: 6, answers: { "f1_l1_q1": "Adverb", "f1_l1_q2": "Noun", "f1_l1_q3": "is", "f1_l1_q4": "clear", "f1_l1_q5": "neatly" }, updatedAt: new Date().toISOString() }
-          },
-          mistakes: {
-            "f1_l1_q6": { formNum: 1, lessonId: "f1_l1", lessonTitle: "Lesson 1.1: Parts of Speech & Sentence Building", questionId: "f1_l1_q6", questionText: "Rearrange into a correct sentence: (every day / reads / Mei / English books).", userAnswer: "Mei every day reads English books.", correctAnswer: "Mei reads English books every day.", mastered: false, wrongCount: 1, updatedAt: new Date().toISOString() }
-          },
-          lastLesson: { formNum: 1, lessonId: "f1_l2" }
-        };
+      if (users["demo@team.edu.my"]) {
+        delete users["demo@team.edu.my"];
         lsSet(LS_USERS, users);
       }
+      const sess = lsGet(LS_SESSION, null);
+      if (sess && sess.email === "demo@team.edu.my") {
+        lsSet(LS_SESSION, null);
+      }
     }
+
+    // Anti-brute-force rate limiter for passcode inputs (5 fails -> 30s cooldown)
+    const rateLimit = { unlockFails: 0, unlockUntil: 0, teacherFails: 0, teacherUntil: 0 };
+    let isBusy = false;
 
     const state = {
       user: null,             // current logged-in student or teacher object
@@ -335,6 +329,7 @@
       essayTarget: 150,
       pendingUnlockForm: null,
       teacherData: { students: [], topMistakes: [], loading: false },
+      teacherTab: "analytics", // analytics | guide
       teacherFilterForm: "All",
       teacherSearch: "",
       assessmentTimer: null,
@@ -557,15 +552,18 @@
     // =========================================================================
     async function handleRegister(e) {
       e.preventDefault();
-      const name = document.getElementById("reg-name").value.trim();
-      const email = document.getElementById("reg-email").value.trim().toLowerCase();
+      if (isBusy) return;
+      const name = document.getElementById("reg-name").value.trim().replace(/\s+/g, " ").slice(0, 40);
+      const email = document.getElementById("reg-email").value.trim().toLowerCase().slice(0, 80);
       const pw = document.getElementById("reg-pw").value;
-      const school = document.getElementById("reg-school").value.trim();
-      const className = document.getElementById("reg-class").value.trim();
-      if (!name || !email || pw.length < 6) {
-        showToast("请填妥姓名、电邮，密码至少 6 位字符", "error");
+      const school = document.getElementById("reg-school").value.trim().slice(0, 50);
+      const className = document.getElementById("reg-class").value.trim().slice(0, 20);
+      if (name.length < 2 || !email || pw.length < 6) {
+        showToast("请填写真实姓名（至少 2 字）、电邮，且密码至少 6 位字符", "error");
         return;
       }
+      isBusy = true;
+      setTimeout(() => { isBusy = false; }, 1500);
 
       if (sbClient) {
         try {
@@ -651,12 +649,26 @@
 
     async function handleTeacherLogin(e) {
       e.preventDefault();
+      const now = Date.now();
+      if (now < rateLimit.teacherUntil) {
+        const secs = Math.ceil((rateLimit.teacherUntil - now) / 1000);
+        showToast(`尝试次数过多，请等待 ${secs} 秒后再试`, "warn");
+        return;
+      }
       const code = document.getElementById("teacher-code").value.trim().toLowerCase();
       const h = await sha256(code);
       if (h !== TEAM_DATA.teacherHash) {
-        showToast("教师通行码错误，请重新输入", "error");
+        rateLimit.teacherFails++;
+        if (rateLimit.teacherFails >= 5) {
+          rateLimit.teacherUntil = Date.now() + 30000;
+          rateLimit.teacherFails = 0;
+          showToast("连续输错 5 次，教师入口已暂时锁定 30 秒", "error");
+        } else {
+          showToast("教师通行码错误，请重新输入", "error");
+        }
         return;
       }
+      rateLimit.teacherFails = 0;
       state.user = {
         id: "teacher_admin",
         email: "teacher@team.edu.my",
@@ -791,15 +803,30 @@
 
     async function handleUnlockSubmit(e) {
       e.preventDefault();
-      const formNum = state.pendingUnlockForm;
-      const entered = document.getElementById("unlock-input").value.trim().toLowerCase();
       const err = document.getElementById("unlock-error");
-      const enteredHash = await sha256(entered);
-      if (enteredHash !== TEAM_DATA.gradeHashes[String(formNum)]) {
-        err.textContent = `密码不正确，请确认 Tingkatan ${formNum} 的小写解锁码后重试。`;
+      const now = Date.now();
+      if (now < rateLimit.unlockUntil) {
+        const secs = Math.ceil((rateLimit.unlockUntil - now) / 1000);
+        err.textContent = `尝试次数过多，请等待 ${secs} 秒后再试。`;
         err.classList.remove("hidden");
         return;
       }
+      const formNum = state.pendingUnlockForm;
+      const entered = document.getElementById("unlock-input").value.trim().toLowerCase();
+      const enteredHash = await sha256(entered);
+      if (enteredHash !== TEAM_DATA.gradeHashes[String(formNum)]) {
+        rateLimit.unlockFails++;
+        if (rateLimit.unlockFails >= 5) {
+          rateLimit.unlockUntil = Date.now() + 30000;
+          rateLimit.unlockFails = 0;
+          err.textContent = "连续输错 5 次，已锁定 30 秒，请向 TEAM 老师确认对应年级密码。";
+        } else {
+          err.textContent = `密码不正确，请确认 Tingkatan ${formNum} 的小写解锁码后重试。`;
+        }
+        err.classList.remove("hidden");
+        return;
+      }
+      rateLimit.unlockFails = 0;
       if (!state.user.unlockedForms.includes(formNum)) {
         state.user.unlockedForms.push(formNum);
         state.user.unlockedForms.sort();
@@ -838,6 +865,7 @@
     }
 
     function openCloudDialog() {
+      if (!state.user || state.user.role !== "teacher") return;
       const cfg = getSbConfig();
       document.getElementById("sb-url-input").value = cfg.url;
       document.getElementById("sb-key-input").value = cfg.key;
@@ -857,8 +885,20 @@
     // 7. PRACTICE SUBMISSION & MISTAKE BOOK LOGIC
     // =========================================================================
     async function gradeCurrentLesson(formNum, lessonId) {
+      if (isBusy) return;
       const lesson = getLessonObj(formNum, lessonId);
       const allQs = lesson.exercises.flatMap(ex => ex.questions);
+      const filledCount = allQs.filter(q => {
+        const el = document.getElementById("ans_" + q.id);
+        return el && el.value.trim().length > 0;
+      }).length;
+      const minRequired = Math.max(1, Math.ceil(allQs.length * 0.5));
+      if (filledCount < minRequired) {
+        showToast(`请先作答至少 ${minRequired} 题（当前已填 ${filledCount}/${allQs.length} 题）再提交批改`, "warn");
+        return;
+      }
+      isBusy = true;
+      setTimeout(() => { isBusy = false; }, 1200);
       const userAnswers = {};
       let correctCount = 0;
       let autoCount = 0;
@@ -1073,11 +1113,8 @@
             <button type="submit" class="btn-primary w-full py-2.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
               <i data-lucide="log-in" class="w-4 h-4"></i>立即登录 · Sign In
             </button>
-            <div class="pt-2 border-t border-slate-200 flex items-center justify-between text-xs">
-              <button type="button" id="demo-student-btn" class="font-semibold text-[#006D77] hover:underline flex items-center gap-1">
-                <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>一键进入学生演示账号
-              </button>
-              <button type="button" id="goto-register-btn" class="text-slate-500 hover:text-slate-900">首次使用？立即注册</button>
+            <div class="pt-2 border-t border-slate-200 flex items-center justify-end text-xs">
+              <button type="button" id="goto-register-btn" class="font-semibold text-[#006D77] hover:underline">首次使用？立即注册 →</button>
             </div>
           </form>`;
       } else if (state.authTab === "register") {
@@ -1085,7 +1122,7 @@
           <form id="register-form" class="space-y-3.5">
             <div>
               <label for="reg-name" class="block text-xs font-semibold text-slate-700 mb-1">学生姓名 · Full Name *</label>
-              <input id="reg-name" type="text" required placeholder="例如：Tan Wei Lun" class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white" />
+              <input id="reg-name" type="text" required minlength="2" maxlength="40" placeholder="例如：Tan Wei Lun" class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white" />
             </div>
             <div>
               <label for="reg-email" class="block text-xs font-semibold text-slate-700 mb-1">电邮地址 · Email *</label>
@@ -1098,11 +1135,11 @@
             <div class="grid grid-cols-2 gap-3">
               <div>
                 <label for="reg-school" class="block text-xs font-semibold text-slate-700 mb-1">学校 · School</label>
-                <input id="reg-school" type="text" placeholder="选填" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white" />
+                <input id="reg-school" type="text" maxlength="50" placeholder="选填" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white" />
               </div>
               <div>
                 <label for="reg-class" class="block text-xs font-semibold text-slate-700 mb-1">班级 · Class</label>
-                <input id="reg-class" type="text" placeholder="如 1 Bestari" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white" />
+                <input id="reg-class" type="text" maxlength="20" placeholder="如 1 Bestari" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white" />
               </div>
             </div>
             <button type="submit" class="btn-primary w-full py-2.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
@@ -1130,8 +1167,8 @@
           <!-- Brand Panel -->
           <div class="lg:w-1/2 bg-[#006D77] text-white p-8 lg:p-14 flex flex-col justify-between">
             <div>
-              <div class="inline-flex items-center gap-3 bg-white px-4 py-2.5 rounded-2xl shadow-sm mb-8">
-                ${TEAM_DATA.logo ? `<img src="${TEAM_DATA.logo}" alt="TEAM Logo" class="h-10 w-auto" />` : `<span class="font-bold text-[#006D77] text-xl">TEAM</span>`}
+              <div class="inline-flex items-center gap-3 bg-white px-6 py-4 rounded-2xl shadow-md mb-8">
+                ${TEAM_DATA.logo ? `<img src="${TEAM_DATA.logo}" alt="TEAM Logo" class="h-16 sm:h-20 w-auto" />` : `<span class="font-bold text-[#006D77] text-3xl">TEAM</span>`}
               </div>
               <h1 class="text-3xl lg:text-4xl font-bold tracking-tight leading-tight mb-4">
                 TEAM 补习社专属英文互动学习平台
@@ -1165,9 +1202,6 @@
             <div class="w-full max-w-md">
               <div class="flex items-center justify-between mb-6">
                 ${cloudPill}
-                <button type="button" id="open-cloud-cfg-auth" class="text-xs font-semibold text-slate-600 hover:text-[#006D77] flex items-center gap-1">
-                  <i data-lucide="settings-2" class="w-3.5 h-3.5"></i>云端设置
-                </button>
               </div>
               <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 sm:p-7">
                 <div class="flex gap-1 p-1 bg-slate-100 rounded-xl mb-6">
@@ -1455,7 +1489,7 @@
                   borderCls = finalOk ? "border-emerald-300 bg-emerald-50/40" : "border-rose-300 bg-rose-50/40";
                   statusBadge = finalOk
                     ? `<span class="inline-flex items-center gap-1 text-xs font-bold text-emerald-700"><i data-lucide="check" class="w-3.5 h-3.5"></i>${overridden ? "已人工标为正确" : "答对了"}</span>`
-                    : `<div class="flex flex-wrap items-center gap-2"><span class="inline-flex items-center gap-1 text-xs font-bold text-[#D62857]"><i data-lucide="x" class="w-3.5 h-3.5"></i>参考答案：${esc(q.answer)}（已自动记入错题本）</span><button type="button" data-override-ok="${q.id}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white text-[11px] font-semibold text-slate-600 hover:border-emerald-500 hover:text-emerald-700">我意思对了·标为正确</button></div>`;
+                    : `<div class="flex flex-wrap items-center gap-2"><span class="inline-flex items-center gap-1 text-xs font-bold text-[#D62857]"><i data-lucide="x" class="w-3.5 h-3.5"></i>参考答案：${esc(q.answer)}（已自动记入错题本）</span>${(val.trim().length > 0 && !/^[A-Ha-h]$/.test((q.answer || "").trim())) ? `<button type="button" data-override-ok="${q.id}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white text-[11px] font-semibold text-slate-600 hover:border-emerald-500 hover:text-emerald-700">我意思对了·标为正确</button>` : ""}</div>`;
                 }
                 const inMistake = state.user.mistakes[q.id] && !state.user.mistakes[q.id].mastered;
                 return `
@@ -1884,7 +1918,7 @@
             </div>
             <div class="flex gap-2 no-print">
               <button type="button" id="print-report-btn" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5"><i data-lucide="printer" class="w-4 h-4"></i>打印学习报告</button>
-              <button type="button" id="open-cloud-cfg-profile" class="px-4 py-2 rounded-xl border border-teal-200 bg-teal-50 text-[#006D77] text-xs font-semibold flex items-center gap-1.5"><i data-lucide="database" class="w-4 h-4"></i>云端同步设置</button>
+
             </div>
           </div>
 
@@ -1930,19 +1964,84 @@
       const avgScore = students.length ? Math.round(students.reduce((a, b) => a + b.avgPct, 0) / students.length) : 0;
       const totalActiveMistakes = students.reduce((a, b) => a + b.activeMistakes, 0);
 
-      return `
+      const gradeCodes = [
+        { form: 1, name: "Tingkatan 1 · Form 1", code: "t1ha1", desc: "KSSM Form 1 基础语法、阅读与短文（40 课）" },
+        { form: 2, name: "Tingkatan 2 · Form 2", code: "t2le2", desc: "KSSM Form 2 语法进阶与 UASA 题型（40 课）" },
+        { form: 3, name: "Tingkatan 3 · Form 3", code: "t3lu3", desc: "PT3 / UASA 中三综合强化（40 课）" },
+        { form: 4, name: "Tingkatan 4 · Form 4", code: "t4ya4", desc: "SPM 1119 高中过渡与作文精讲（40 课）" },
+        { form: 5, name: "Tingkatan 5 · Form 5", code: "t5ah1", desc: "SPM 1119 冲刺与全真模考（40 课）" }
+      ];
+
+      const tTabCls = (t) => `px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${state.teacherTab === t ? "bg-[#006D77] text-white shadow-sm" : "bg-slate-100 text-slate-600 hover:bg-slate-200"}`;
+
+      const guideHtml = `
         <div class="space-y-5 fade-in">
-          <div class="bg-white rounded-2xl border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h1 class="text-xl font-bold text-slate-900">TEAM 教师管理看板 · Teacher Portal</h1>
-              <p class="text-xs text-slate-500 mt-1">查看学生进度、高频错题排行，并可免密码巡检 Form 1–5 全部课程。</p>
+          <!-- Grade Passwords Card -->
+          <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="text-base font-bold text-slate-900 flex items-center gap-2"><i data-lucide="key-round" class="w-4 h-4 text-[#006D77]"></i>各年级首次解锁密码 · Grade Unlock Passcodes</h2>
+                <p class="text-xs text-slate-500 mt-0.5">仅教师端可见（全小写）。上课投影学生数据时请切回「学生进度看板」，避免学生提前看到其他年级密码。</p>
+              </div>
             </div>
-            <div class="flex flex-wrap gap-2">
-              <button type="button" id="teacher-refresh-btn" class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>刷新数据</button>
-              <button type="button" id="teacher-export-btn" class="px-3.5 py-2 rounded-xl bg-teal-50 border border-teal-200 text-[#006D77] text-xs font-semibold flex items-center gap-1.5"><i data-lucide="download" class="w-3.5 h-3.5"></i>导出 CSV 报表</button>
-              <button type="button" id="open-cloud-cfg-teacher" class="btn-primary px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5"><i data-lucide="database" class="w-3.5 h-3.5"></i>Supabase 设置</button>
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              ${gradeCodes.map(g => `
+                <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-3">
+                  <div>
+                    <div class="text-xs font-bold text-[#006D77]">${g.name}</div>
+                    <div class="text-[11px] text-slate-500 mt-0.5">${g.desc}</div>
+                  </div>
+                  <div class="flex items-center justify-between bg-white border border-slate-200 rounded-lg px-3 py-2">
+                    <code class="text-base font-bold tracking-wider text-slate-900 select-all">${g.code}</code>
+                    <button type="button" data-copy-text="${g.code}" class="px-2.5 py-1 rounded-md bg-teal-50 hover:bg-teal-100 text-[#006D77] text-xs font-semibold flex items-center gap-1">
+                      <i data-lucide="copy" class="w-3.5 h-3.5"></i>复制
+                    </button>
+                  </div>
+                </div>`).join("")}
             </div>
           </div>
+
+          <!-- Teacher SOP & Troubleshooting -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <h3 class="text-sm font-bold text-slate-900 flex items-center gap-2"><i data-lucide="clipboard-list" class="w-4 h-4 text-[#006D77]"></i>课堂带班使用流程（发给学生前必看）</h3>
+              <ol class="text-xs text-slate-700 space-y-2.5 list-decimal pl-4 leading-relaxed">
+                <li><strong>首次注册</strong>：让学生点击登录页「首次注册」，填写真实姓名、电邮与至少 6 位密码（已关闭邮箱验证，注册后可立即进入）。</li>
+                <li><strong>输入年级密码</strong>：学生进入对应年级卡片时，输入上方对应的小写解锁码。解锁成功后永久绑定该账号，换手机或电脑也无需重输。</li>
+                <li><strong>错题本与词汇宝典</strong>：每次提交练习会自动批改并收录错题；「词汇宝典」含 31 个单元及 6 张考试作文格式样图，无需解锁即可查阅。</li>
+                <li><strong>防捣乱保护已开启</strong>：学生必须完成至少一半题目才可提交；空白题与单字母选择题不可手动「标为正确」；密码连续输错 5 次会自动冷却 30 秒；云端设置按钮已对学生隐藏。</li>
+              </ol>
+            </div>
+
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <h3 class="text-sm font-bold text-slate-900 flex items-center gap-2"><i data-lucide="wrench" class="w-4 h-4 text-[#D62857]"></i>常见问题与 Supabase 管理指令</h3>
+              <div class="space-y-3 text-xs text-slate-700 leading-relaxed">
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1.5">
+                  <div class="font-bold text-slate-900">1. 学生忘记登录密码怎么办？</div>
+                  <p class="text-slate-600">Supabase 采用单向加密，无法查看原密码。在 Supabase 控制台的 <strong>SQL Editor</strong> 执行以下语句即可为其重设临时密码（保留全部进度）：</p>
+                  <div class="relative">
+                    <pre class="bg-slate-900 text-teal-200 p-2.5 rounded-lg text-[11px] overflow-x-auto">update auth.users set encrypted_password = crypt('team123456', gen_salt('bf')) where email = '学生电邮@example.com';</pre>
+                    <button type="button" data-copy-text="update auth.users set encrypted_password = crypt('team123456', gen_salt('bf')) where email = '学生电邮@example.com';" class="mt-1.5 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 text-[11px] font-semibold">复制重置密码 SQL</button>
+                  </div>
+                </div>
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1.5">
+                  <div class="font-bold text-slate-900">2. 如何让老师账号直接同步查看全班云端数据？</div>
+                  <p class="text-slate-600">老师先用自己电邮在网站注册一个普通账号，再在 Supabase SQL Editor 执行下方语句升级为云端教师角色，之后用该电邮登录即可实时查看全班云端成绩：</p>
+                  <pre class="bg-slate-900 text-teal-200 p-2.5 rounded-lg text-[11px] overflow-x-auto">update public.team_profiles set role = 'teacher' where email = '老师电邮@example.com';</pre>
+                  <button type="button" data-copy-text="update public.team_profiles set role = 'teacher' where email = '老师电邮@example.com';" class="mt-1.5 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 text-[11px] font-semibold">复制升级教师 SQL</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>`;
+
+      const analyticsHtml = `
+        <div class="space-y-5 fade-in">
+          ${!state.user.sbId && state.isCloud ? `
+            <div class="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs text-amber-900 flex items-start gap-2.5">
+              <i data-lucide="info" class="w-4 h-4 shrink-0 mt-0.5 text-amber-700"></i>
+              <div>当前通过<strong>教师通行码</strong>进入。如需实时拉取全班 Supabase 云端学生成绩，请先按「年级密码与教师指南」中的步骤将你的邮箱设为云端教师角色，再从「学生登录」页使用教师邮箱登录。</div>
+            </div>` : ""}
 
           <div class="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div class="bg-white rounded-xl border border-slate-200 p-4">
@@ -1988,7 +2087,7 @@
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                  ${students.map(s => `
+                  ${students.length === 0 ? `<tr><td colspan="6" class="px-3 py-6 text-center text-xs text-slate-400">目前暂无学生记录</td></tr>` : students.map(s => `
                     <tr class="hover:bg-slate-50">
                       <td class="px-3 py-2.5"><div class="font-semibold text-slate-900">${esc(s.name)}</div><div class="text-xs text-slate-400">${esc(s.email)}</div></td>
                       <td class="px-3 py-2.5 text-xs text-slate-600">${esc(s.school)} · ${esc(s.className)}</td>
@@ -2018,6 +2117,28 @@
                   </div>`).join("")}
               </div>`}
           </div>
+        </div>`;
+
+      return `
+        <div class="space-y-5 fade-in">
+          <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h1 class="text-xl font-bold text-slate-900">TEAM 教师管理看板 · Teacher Portal</h1>
+                <p class="text-xs text-slate-500 mt-1">查看学生进度、高频错题排行、各年级解锁密码，并可免密码巡检 Form 1–5 全部课程。</p>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button type="button" id="teacher-refresh-btn" class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>刷新数据</button>
+                <button type="button" id="teacher-export-btn" class="px-3.5 py-2 rounded-xl bg-teal-50 border border-teal-200 text-[#006D77] text-xs font-semibold flex items-center gap-1.5"><i data-lucide="download" class="w-3.5 h-3.5"></i>导出 CSV 报表</button>
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
+              <button type="button" data-teacher-tab="analytics" class="${tTabCls("analytics")}"><i data-lucide="bar-chart-3" class="w-3.5 h-3.5"></i>学生进度与错题看板</button>
+              <button type="button" data-teacher-tab="guide" class="${tTabCls("guide")}"><i data-lucide="key-round" class="w-3.5 h-3.5"></i>年级密码与教师指南</button>
+            </div>
+          </div>
+
+          ${state.teacherTab === "guide" ? guideHtml : analyticsHtml}
         </div>`;
     }
 
@@ -2058,9 +2179,9 @@
           <!-- Desktop Sidebar -->
           <aside class="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 p-4 justify-between no-print">
             <div>
-              <div class="flex items-center gap-2.5 px-2 pb-4 mb-4 border-b border-slate-100">
-                ${TEAM_DATA.logo ? `<img src="${TEAM_DATA.logo}" alt="TEAM" class="h-8 w-auto" />` : `<span class="font-bold text-[#006D77]">TEAM</span>`}
-                <span class="text-xs font-bold text-slate-700 leading-tight">English<br/>Online</span>
+              <div class="flex flex-col items-start gap-1.5 px-2 pb-4 mb-4 border-b border-slate-100">
+                ${TEAM_DATA.logo ? `<img src="${TEAM_DATA.logo}" alt="TEAM" class="h-12 w-auto" />` : `<span class="font-bold text-[#006D77] text-2xl">TEAM</span>`}
+                <span class="text-xs font-bold text-slate-600 tracking-wide">English Online · Form 1–5</span>
               </div>
               <nav class="space-y-1">
                 ${navItems.map(n => `
@@ -2090,8 +2211,8 @@
 
           <!-- Mobile Top Header -->
           <header class="lg:hidden sticky top-0 z-30 bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between no-print">
-            <div class="flex items-center gap-2">
-              ${TEAM_DATA.logo ? `<img src="${TEAM_DATA.logo}" alt="TEAM" class="h-7 w-auto" />` : `<span class="font-bold text-[#006D77]">TEAM</span>`}
+            <div class="flex items-center gap-2.5">
+              ${TEAM_DATA.logo ? `<img src="${TEAM_DATA.logo}" alt="TEAM" class="h-10 w-auto" />` : `<span class="font-bold text-[#006D77] text-xl">TEAM</span>`}
               <span class="text-xs font-bold text-slate-800">English Online</span>
             </div>
             <div class="flex items-center gap-2">
@@ -2136,20 +2257,19 @@
       document.getElementById("register-form")?.addEventListener("submit", handleRegister);
       document.getElementById("teacher-form")?.addEventListener("submit", handleTeacherLogin);
       document.getElementById("goto-register-btn")?.addEventListener("click", () => { state.authTab = "register"; render(); });
-      document.getElementById("demo-student-btn")?.addEventListener("click", () => {
-        ensureLocalSeed();
-        const users = lsGet(LS_USERS, {});
-        state.user = users["demo@team.edu.my"];
-        lsSet(LS_SESSION, { email: state.user.email, role: "student" });
-        state.view = "dashboard";
-        showToast("已登录演示学生账号（Form 1 已解锁，其他年级可测试输入密码解锁）", "success");
+      // Teacher tabs & copy buttons
+      document.querySelectorAll("[data-teacher-tab]").forEach(b => b.addEventListener("click", () => {
+        state.teacherTab = b.dataset.teacherTab;
         render();
-      });
-
-      // Cloud config triggers
-      ["open-cloud-cfg-auth", "open-cloud-cfg-profile", "open-cloud-cfg-teacher"].forEach(id => {
-        document.getElementById(id)?.addEventListener("click", openCloudDialog);
-      });
+      }));
+      document.querySelectorAll("[data-copy-text]").forEach(b => b.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(b.dataset.copyText);
+          showToast("已复制到剪贴板", "success");
+        } catch (e) {
+          showToast("请手动选中文字复制", "info");
+        }
+      }));
 
       // Sign out
       ["signout-btn-desk", "signout-btn-mob"].forEach(id => {
@@ -2272,7 +2392,7 @@
     // 10. BOOTSTRAP
     // =========================================================================
     (async function boot() {
-      ensureLocalSeed();
+      purgeDemoStudent();
       state.isCloud = initSupabase();
       if (sbClient) {
         try {
