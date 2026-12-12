@@ -96,6 +96,37 @@
     </div>
   </dialog>
 
+  <!-- Hidden Teacher Login Dialog (triggered by clicking 首次注册 4 times) -->
+  <dialog id="teacher-dialog" class="rounded-2xl p-0 w-[92vw] max-w-md shadow-2xl border border-slate-200 bg-white">
+    <form id="teacher-form" class="p-6">
+      <div class="flex items-start justify-between gap-3 mb-4">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded-xl bg-teal-50 text-[#006D77] flex items-center justify-center">
+            <i data-lucide="shield-check" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h3 class="text-base font-bold text-slate-900">TEAM 教师入口 · Teacher Portal</h3>
+            <p class="text-xs text-slate-500">请输入教师通行码进入管理看板</p>
+          </div>
+        </div>
+        <button type="button" id="teacher-close-btn" class="text-slate-400 hover:text-slate-700 p-1 rounded-lg" aria-label="Close">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+      <div class="space-y-3">
+        <div>
+          <label for="teacher-code" class="block text-xs font-semibold text-slate-700 mb-1.5">教师通行码 · Teacher Passcode</label>
+          <input id="teacher-code" type="password" autocomplete="off" required placeholder="请输入教师通行码" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-slate-900 text-sm focus:border-[#006D77]" />
+        </div>
+        <p id="teacher-error" class="text-xs text-[#D62857] font-medium hidden"></p>
+      </div>
+      <div class="mt-5 flex justify-end gap-2">
+        <button type="button" id="teacher-cancel-btn" class="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100">取消</button>
+        <button type="submit" class="btn-primary px-5 py-2 rounded-xl text-sm font-semibold">进入教师看板</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Image Lightbox Dialog -->
   <dialog id="img-dialog" class="rounded-2xl p-0 border border-slate-200 shadow-2xl w-[95vw] max-w-4xl bg-white">
     <div class="flex items-center justify-between px-5 py-3.5 border-b border-slate-200">
@@ -669,6 +700,8 @@
         return;
       }
       rateLimit.teacherFails = 0;
+      const tDlg = document.getElementById("teacher-dialog");
+      if (tDlg && tDlg.open) tDlg.close();
       state.user = {
         id: "teacher_admin",
         email: "teacher@team.edu.my",
@@ -1146,20 +1179,6 @@
               <i data-lucide="user-plus" class="w-4 h-4"></i>完成注册并进入 · Register
             </button>
           </form>`;
-      } else {
-        formHtml = `
-          <form id="teacher-form" class="space-y-4">
-            <div class="rounded-xl bg-teal-50 border border-teal-200 p-3 text-xs text-slate-700 leading-relaxed">
-              教师端可免密码浏览 Form 1–5 全部 200 课教材、查看学生完成度与全班高频错题排行，并配置 Supabase 云端同步。
-            </div>
-            <div>
-              <label for="teacher-code" class="block text-xs font-semibold text-slate-700 mb-1.5">教师通行码 · Teacher Passcode</label>
-              <input id="teacher-code" type="password" required placeholder="请输入教师通行码" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white" />
-            </div>
-            <button type="submit" class="btn-primary w-full py-2.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
-              <i data-lucide="shield-check" class="w-4 h-4"></i>进入教师看板 · Teacher Portal
-            </button>
-          </form>`;
       }
 
       return `
@@ -1206,8 +1225,7 @@
               <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 sm:p-7">
                 <div class="flex gap-1 p-1 bg-slate-100 rounded-xl mb-6">
                   <button type="button" data-auth-tab="login" class="${tabCls("login")}">学生登录</button>
-                  <button type="button" data-auth-tab="register" class="${tabCls("register")}">首次注册</button>
-                  <button type="button" data-auth-tab="teacher" class="${tabCls("teacher")}">教师入口</button>
+                  <button type="button" data-auth-tab="register" id="register-tab-btn" class="${tabCls("register")}">首次注册</button>
                 </div>
                 ${formHtml}
               </div>
@@ -2009,6 +2027,7 @@
                 <li><strong>首次注册</strong>：让学生点击登录页「首次注册」，填写真实姓名、电邮与至少 6 位密码（已关闭邮箱验证，注册后可立即进入）。</li>
                 <li><strong>输入年级密码</strong>：学生进入对应年级卡片时，输入上方对应的小写解锁码。解锁成功后永久绑定该账号，换手机或电脑也无需重输。</li>
                 <li><strong>错题本与词汇宝典</strong>：每次提交练习会自动批改并收录错题；「词汇宝典」含 31 个单元及 6 张考试作文格式样图，无需解锁即可查阅。</li>
+                <li><strong>隐藏教师入口</strong>：登录页已隐藏「教师入口」按钮，老师只需连续点击<strong>「首次注册」4 次</strong>即可弹出教师通行码登录框。</li>
                 <li><strong>防捣乱保护已开启</strong>：学生必须完成至少一半题目才可提交；空白题与单字母选择题不可手动「标为正确」；密码连续输错 5 次会自动冷却 30 秒；云端设置按钮已对学生隐藏。</li>
               </ol>
             </div>
@@ -2252,10 +2271,36 @@
     // =========================================================================
     function bindDynamicEvents() {
       // Auth tabs & forms
-      document.querySelectorAll("[data-auth-tab]").forEach(b => b.addEventListener("click", () => { state.authTab = b.dataset.authTab; render(); }));
+      document.querySelectorAll("[data-auth-tab]").forEach(b => b.addEventListener("click", () => {
+        const targetTab = b.dataset.authTab;
+        if (targetTab === "register") {
+          const now = Date.now();
+          if (now - (window._regClickTs || 0) > 2500) window._regClickCount = 0;
+          window._regClickTs = now;
+          window._regClickCount = (window._regClickCount || 0) + 1;
+          if (window._regClickCount >= 4) {
+            window._regClickCount = 0;
+            const dlg = document.getElementById("teacher-dialog");
+            const inp = document.getElementById("teacher-code");
+            const err = document.getElementById("teacher-error");
+            if (inp) inp.value = "";
+            if (err) { err.textContent = ""; err.classList.add("hidden"); }
+            if (dlg && !dlg.open) {
+              dlg.showModal();
+              setTimeout(() => inp && inp.focus(), 40);
+            }
+            return;
+          }
+        } else {
+          window._regClickCount = 0;
+        }
+        if (state.authTab !== targetTab) {
+          state.authTab = targetTab;
+          render();
+        }
+      }));
       document.getElementById("login-form")?.addEventListener("submit", handleLogin);
       document.getElementById("register-form")?.addEventListener("submit", handleRegister);
-      document.getElementById("teacher-form")?.addEventListener("submit", handleTeacherLogin);
       document.getElementById("goto-register-btn")?.addEventListener("click", () => { state.authTab = "register"; render(); });
       // Teacher tabs & copy buttons
       document.querySelectorAll("[data-teacher-tab]").forEach(b => b.addEventListener("click", () => {
@@ -2364,6 +2409,9 @@
 
     // Static Dialog Listeners
     document.getElementById("unlock-form").addEventListener("submit", handleUnlockSubmit);
+    document.getElementById("teacher-form").addEventListener("submit", handleTeacherLogin);
+    document.getElementById("teacher-close-btn").addEventListener("click", () => document.getElementById("teacher-dialog").close());
+    document.getElementById("teacher-cancel-btn").addEventListener("click", () => document.getElementById("teacher-dialog").close());
     document.getElementById("unlock-close-btn").addEventListener("click", () => document.getElementById("unlock-dialog").close());
     document.getElementById("unlock-cancel-btn").addEventListener("click", () => document.getElementById("unlock-dialog").close());
     document.getElementById("img-dialog-close").addEventListener("click", () => document.getElementById("img-dialog").close());
