@@ -376,45 +376,98 @@
       lsSet(LS_SESSION, { email: state.user.email, role: state.user.role });
     }
 
-    async function syncUnlockToCloud(formNum) {
-      if (!sbClient || !state.user || !state.user.sbId) return;
+    async function ensureCloudProfile() {
+      if (!sbClient || !state.user || !state.user.sbId) return false;
       try {
-        await sbClient.from("team_unlocked_grades").upsert({ user_id: state.user.sbId, form_num: formNum }, { onConflict: "user_id,form_num" });
-      } catch (e) {}
+        const { error } = await sbClient.from("team_profiles").upsert({
+          id: state.user.sbId,
+          email: state.user.email || "",
+          full_name: state.user.name || (state.user.email || "Student").split("@")[0],
+          school: state.user.school || "",
+          class_name: state.user.className || "",
+          role: state.user.role === "teacher" ? "teacher" : "student"
+        }, { onConflict: "id" });
+        if (error) {
+          console.error("ensureCloudProfile error:", error);
+          return false;
+        }
+        return true;
+      } catch (e) {
+        console.error("ensureCloudProfile exception:", e);
+        return false;
+      }
+    }
+
+    async function syncUnlockToCloud(formNum) {
+      if (!sbClient || !state.user || !state.user.sbId) return false;
+      try {
+        let { error } = await sbClient.from("team_unlocked_grades").upsert(
+          { user_id: state.user.sbId, form_num: Number(formNum) },
+          { onConflict: "user_id,form_num" }
+        );
+        if (error) {
+          // Auto-heal missing team_profiles foreign key row, then retry once
+          await ensureCloudProfile();
+          const retry = await sbClient.from("team_unlocked_grades").upsert(
+            { user_id: state.user.sbId, form_num: Number(formNum) },
+            { onConflict: "user_id,form_num" }
+          );
+          error = retry.error;
+        }
+        if (error) {
+          console.error("syncUnlockToCloud error:", error);
+          showToast("云端保存解锁状态失败：" + error.message, "warn");
+          return false;
+        }
+        return true;
+      } catch (e) {
+        console.error("syncUnlockToCloud exception:", e);
+        return false;
+      }
     }
 
     async function syncProgressToCloud(lessonId, prog) {
       if (!sbClient || !state.user || !state.user.sbId) return;
       try {
-        await sbClient.from("team_lesson_progress").upsert({
+        const row = {
           user_id: state.user.sbId,
-          form_num: prog.formNum,
+          form_num: Number(prog.formNum),
           lesson_id: lessonId,
           completed: !!prog.completed,
           best_score: prog.bestScore || 0,
           total_questions: prog.total || 0,
           answers_json: prog.answers || {},
           updated_at: new Date().toISOString()
-        }, { onConflict: "user_id,lesson_id" });
+        };
+        let { error } = await sbClient.from("team_lesson_progress").upsert(row, { onConflict: "user_id,lesson_id" });
+        if (error) {
+          await ensureCloudProfile();
+          await sbClient.from("team_lesson_progress").upsert(row, { onConflict: "user_id,lesson_id" });
+        }
       } catch (e) {}
     }
 
     async function syncMistakeToCloud(m) {
       if (!sbClient || !state.user || !state.user.sbId) return;
       try {
-        await sbClient.from("team_mistakes").upsert({
+        const row = {
           user_id: state.user.sbId,
-          form_num: m.formNum,
+          form_num: Number(m.formNum),
           lesson_id: m.lessonId,
           lesson_title: m.lessonTitle,
           question_id: m.questionId,
           question_text: m.questionText,
           user_answer: m.userAnswer || "",
-          correct_answer: m.correctAnswer,
+          correct_answer: m.correctAnswer || "",
           mastered: !!m.mastered,
           wrong_count: m.wrongCount || 1,
           updated_at: new Date().toISOString()
-        }, { onConflict: "user_id,question_id" });
+        };
+        let { error } = await sbClient.from("team_mistakes").upsert(row, { onConflict: "user_id,question_id" });
+        if (error) {
+          await ensureCloudProfile();
+          await sbClient.from("team_mistakes").upsert(row, { onConflict: "user_id,question_id" });
+        }
       } catch (e) {}
     }
 
@@ -729,7 +782,11 @@
         sbClient.from("team_mistakes").select("*").eq("user_id", uid)
       ]);
       const p = profRes.data || {};
-      const unlockedForms = (gradeRes.data || []).map(r => r.form_num);
+      const cloudForms = (gradeRes.data || []).map(r => Number(r.form_num)).filter(n => n >= 1 && n <= 5);
+      const localUsers = lsGet(LS_USERS, {});
+      const localRec = localUsers[(sbUser.email || "").toLowerCase()];
+      const localForms = (localRec && Array.isArray(localRec.unlockedForms)) ? localRec.unlockedForms.map(Number).filter(n => n >= 1 && n <= 5) : [];
+      const unlockedForms = Array.from(new Set([...cloudForms, ...localForms])).sort((a, b) => a - b);
       const progress = {};
       let latest = null;
       for (const r of (progRes.data || [])) {
@@ -754,6 +811,16 @@
         mistakes,
         lastLesson: latest ? { formNum: latest.formNum, lessonId: latest.lessonId } : null
       };
+      if (!profRes.data) {
+        await ensureCloudProfile();
+      }
+      // Backfill any locally unlocked forms that failed to reach cloud earlier
+      for (const fNum of unlockedForms) {
+        if (!cloudForms.includes(fNum)) {
+          await syncUnlockToCloud(fNum);
+        }
+      }
+      saveCurrentUserLocal();
       if (state.user.role === "teacher") await loadTeacherAnalytics();
     }
 
